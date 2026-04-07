@@ -1,0 +1,175 @@
+#设计文件结构
+
+project_download/
+├── config/
+│   └── config.yaml
+├── metadata/
+│   └── samples.tsv
+├── workflow/
+│   ├── Snakefile
+│   ├── rules/
+│   │   ├── resolve.smk
+│   │   └── download.smk
+│   └── scripts/
+│       └── resolve_accession.py
+├── results/
+│   ├── resolved/
+│   └── fastq/
+├── logs/
+└── envs/
+
+metadata/ 放用户输入
+resolved/ 放 accession 解析结果
+fastq/ 放最终下载数据
+rules/ 和 scripts/ 分开，后期维护方便
+
+
+
+
+解析id
+rule resolve_accession:
+    input:
+        samples=config["samples"]
+    output:
+        "results/resolved/{sample}.resolved.tsv"
+    params:
+        sample="{sample}"
+    log:
+        "logs/resolve_{sample}.log"
+    shell:
+        r"""
+        python workflow/scripts/resolve_accession.py \
+            --samples {input.samples} \
+            --sample {params.sample} \
+            --out {output} \
+            > {log} 2>&1
+        """
+下载规则
+rule download_fastq:
+    input:
+        resolved="results/resolved/{sample}.resolved.tsv"
+    output:
+        touch("results/fastq/{sample}.done")
+    params:
+        outdir="results/fastq/{sample}",
+        tmpdir=config["tmpdir"]
+    threads: config["download"]["threads"]
+    log:
+        "logs/download_{sample}.log"
+    shell:
+        r"""
+        mkdir -p {params.outdir}
+        mkdir -p {params.tmpdir}
+
+        tail -n +2 {input.resolved} | cut -f4 | while read RUN; do
+            prefetch "$RUN" --max-size u -O {params.tmpdir}
+            fasterq-dump "$RUN" \
+                --threads {threads} \
+                -O {params.outdir} \
+                -t {params.tmpdir}
+
+            if ls {params.outdir}/${{RUN}}*.fastq >/dev/null 2>&1; then
+                pigz -p {threads} {params.outdir}/${{RUN}}*.fastq
+            fi
+        done
+
+        touch {output}
+        """
+主程序
+
+#!/usr/bin/env python3
+import argparse
+import pandas as pd
+import subprocess
+import sys
+import re
+from pathlib import Path
+
+def run_cmd(cmd):
+    result = subprocess.run(cmd, shell=True, text=True, capture_output=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"Command failed: {cmd}\nSTDERR:\n{result.stderr}")
+    return result.stdout.strip()
+
+def detect_accession_type(acc):
+    if re.match(r"^(SRR|ERR|DRR)\d+$", acc):
+        return "run"
+    elif re.match(r"^(SRX|ERX|DRX)\d+$", acc):
+        return "experiment"
+    elif re.match(r"^(SRP|ERP|DRP|PRJNA|PRJEB|PRJDB)\d+$", acc):
+        return "project"
+    elif re.match(r"^(GSM)\d+$", acc):
+        return "gsm"
+    elif re.match(r"^(GSE)\d+$", acc):
+        return "gse"
+    else:
+        return "unknown"
+
+def resolve_run(acc, acc_type):
+    if acc_type == "run":
+        return [acc]
+
+    if acc_type in {"project", "experiment"}:
+        cmd = f'esearch -db sra -query "{acc}" | efetch -format runinfo'
+        out = run_cmd(cmd)
+        lines = out.splitlines()
+        if len(lines) < 2:
+            return []
+        header = lines[0].split(",")
+        if "Run" not in header:
+            return []
+        run_idx = header.index("Run")
+        runs = []
+        for line in lines[1:]:
+            cols = line.split(",")
+            if len(cols) > run_idx and cols[run_idx]:
+                runs.append(cols[run_idx])
+        return sorted(set(runs))
+
+    if acc_type in {"gsm", "gse"}:
+        cmd = f'esearch -db gds -query "{acc}" | elink -target sra | efetch -format runinfo'
+        out = run_cmd(cmd)
+        lines = out.splitlines()
+        if len(lines) < 2:
+            return []
+        header = lines[0].split(",")
+        if "Run" not in header:
+            return []
+        run_idx = header.index("Run")
+        runs = []
+        for line in lines[1:]:
+            cols = line.split(",")
+            if len(cols) > run_idx and cols[run_idx]:
+                runs.append(cols[run_idx])
+        return sorted(set(runs))
+
+    return []
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--samples", required=True)
+    parser.add_argument("--sample", required=True)
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args()
+
+    df = pd.read_csv(args.samples, sep="\t")
+    row = df[df["sample_id"] == args.sample]
+    if row.empty:
+        raise ValueError(f"Sample {args.sample} not found in samples table")
+
+    accession = row.iloc[0]["accession"]
+    acc_type = detect_accession_type(accession)
+    runs = resolve_run(accession, acc_type)
+
+    out_df = pd.DataFrame({
+        "sample_id": [args.sample] * len(runs),
+        "input_accession": [accession] * len(runs),
+        "accession_type": [acc_type] * len(runs),
+        "run": runs
+    })
+
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    out_df.to_csv(args.out, sep="\t", index=False)
+
+if __name__ == "__main__":
+    main()
