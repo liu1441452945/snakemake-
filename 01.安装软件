@@ -1,0 +1,26 @@
+#snakemake最好创建一个新环境，然后安装对应的软件
+conda create -n snakemake python=3.11 -y
+
+#新镜像的代码
+cat > ~/.condarc <<'EOF'
+channels:
+  - conda-forge
+  - bioconda
+  - defaults
+show_channel_urls: true
+channel_priority: strict
+
+default_channels:
+  - https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/main
+  - https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/r
+  - https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/msys2
+
+custom_channels:
+  conda-forge: https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud
+  bioconda: https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud
+  pytorch: https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud
+  qiime2: https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud
+EOF
+
+#安装对应的软件，我这里是要做一个能自动识别数据编号，然后进行下载，预处理的流程
+conda install sra-tools entrez-direct ncbi-datasets-cli pandas pyyaml requests curl wget jq pigz -y
